@@ -1,8 +1,11 @@
 import pollutantDomain from "../shared/domain/pollutants-module.js";
 import networkDomain from "../shared/domain/networks-module.js";
 import coordinator from "./hex-map-coordinator.js";
+import { createHexLabels } from "./hex-map-labels.js";
+import { syncHexOutlines, trackHexHover } from "./hex-map-outlines.js";
 import networkController from "./hex-map-network-controller.js";
 import urlState from "./hex-map-url-state.js";
+import zoomPan from "./hex-map-zoom-pan.js";
 import summary from "./hex-map-summary.js";
 import scrollAffordances from "./hex-map-scroll-affordances.js";
 import truncation from "./hex-map-truncation.js";
@@ -347,6 +350,7 @@ function initHexMapCrController() {
       ];
       const mapSvg = byId("hex-map");
       const svg = d3.select("#cr-hex-map");
+      const labels = createHexLabels(svg.node());
       const mapResizeTarget = svg.node()?.parentElement || svg.node();
       if (mapResizeTarget && typeof ResizeObserver !== "undefined") {
         const mapResizeObserver = new ResizeObserver(() => {
@@ -1038,6 +1042,7 @@ function initHexMapCrController() {
                 const targetFill = el.getAttribute("data-fill");
                 if (targetFill) el.style.fill = targetFill;
               });
+              labels.paint();
             });
           });
         } else {
@@ -2017,14 +2022,19 @@ function initHexMapCrController() {
         }
         if (!selectedAreaCode) {
           hexes.classed("is-selected", false).classed("is-dimmed", false);
+          syncHexOutlines(svg.node());
+          labels.paint();
           return;
         }
         hexes
           .classed("is-selected", (cell) => resolveCellAreaCode(cell) === selectedAreaCode)
           .classed("is-dimmed", (cell) => resolveCellAreaCode(cell) !== selectedAreaCode);
+        syncHexOutlines(svg.node());
+        labels.paint();
       }
 
       function setSelectedCell(cell, options = {}) {
+        if (!cell && selectedAreaCode) zoomPan.retainViewportShift(mapCanvasWrap);
         selectedCell = cell || null;
         selectedAreaCode = resolveCellAreaCode(cell);
         if (mapCanvasWrap) mapCanvasWrap.classList.toggle("hex-selected", !!cell);
@@ -2055,29 +2065,12 @@ function initHexMapCrController() {
         if (!mapCanvasWrap) {
           return;
         }
-        if (!selectedAreaCode) {
-          mapCanvasWrap.style.removeProperty("--selected-hex-shift-y");
-          return;
-        }
+        if (!selectedAreaCode) return;
         window.requestAnimationFrame(() => {
           if (!selectedAreaCode || !mapCanvasWrap) {
             return;
           }
-          mapCanvasWrap.style.setProperty("--selected-hex-shift-y", "0px");
-          const selectedHex = svg.node()?.querySelector(".hex.is-selected");
-          const viewport = mapCanvasWrap.querySelector(".map-svg-viewport");
-          if (!selectedHex || !viewport) {
-            return;
-          }
-          const hexRect = selectedHex.getBoundingClientRect();
-          const viewportRect = viewport.getBoundingClientRect();
-          const panelHeight = Number.parseFloat(getComputedStyle(mapCanvasWrap).getPropertyValue("--sensor-panel-height")) || 240;
-          const visibleHeight = Math.max(120, viewportRect.height - panelHeight);
-          const targetY = viewportRect.top + (visibleHeight / 2);
-          const hexY = hexRect.top + (hexRect.height / 2);
-          const maxShiftY = Math.max(panelHeight * 0.3, viewportRect.height * 0.35);
-          const shiftY = Math.max(-maxShiftY, Math.min(maxShiftY, targetY - hexY));
-          mapCanvasWrap.style.setProperty("--selected-hex-shift-y", `${shiftY.toFixed(1)}px`);
+          zoomPan.frameSelectedHexInCanvas(mapCanvasWrap, svg.node(), inlinePanel);
         });
       }
 
@@ -2712,6 +2705,27 @@ function initHexMapCrController() {
         return [];
       }
 
+      // Merged hexes leave near-coincident vertices that mitred joins draw as barbs.
+      function cleanOutlineRing(ring, minDistance = 0.01) {
+        const isNear = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]) < minDistance;
+        const first = ring[0];
+        const last = ring[ring.length - 1];
+        const isClosed = ring.length > 1 && first[0] === last[0] && first[1] === last[1];
+        const cleaned = [];
+        (isClosed ? ring.slice(0, -1) : ring).forEach((point) => {
+          if (!cleaned.length || !isNear(point, cleaned[cleaned.length - 1])) {
+            cleaned.push(point);
+          }
+        });
+        while (cleaned.length > 1 && isNear(cleaned[cleaned.length - 1], cleaned[0])) {
+          cleaned.pop();
+        }
+        if (isClosed && cleaned.length) {
+          cleaned.push([...cleaned[0]]);
+        }
+        return cleaned;
+      }
+
       function computePolygonBounds(cells) {
         let minX = Infinity;
         let minY = Infinity;
@@ -2987,7 +3001,7 @@ function initHexMapCrController() {
           if (activeRegion && regionName !== activeRegion) {
             return;
           }
-          const rings = extractOuterRings(feature?.geometry);
+          const rings = extractOuterRings(feature?.geometry).map((ring) => cleanOutlineRing(ring));
           if (!rings.length) {
             return;
           }
@@ -3298,6 +3312,10 @@ function initHexMapCrController() {
         }).join("");
       }
 
+      function getCellRings(cell) {
+        return cell.paths || (hexSide ? [hexPoints(cell.cx, cell.cy, hexSide)] : []);
+      }
+
       function applyMetricState() {
         metricInputs.forEach((input) => {
           input.checked = input.value === currentMetric;
@@ -3582,7 +3600,7 @@ function initHexMapCrController() {
         const noDataColor = getComputedStyle(document.documentElement).getPropertyValue("--no-data").trim() || "#efe6d8";
 
         const hexGroup = svg.append("g");
-        hexGroup.selectAll("path")
+        const hexes = hexGroup.selectAll("path")
           .data(hexCells)
           .join("path")
           .attr("class", (cell) => {
@@ -3591,10 +3609,7 @@ function initHexMapCrController() {
             const value = getMetricValue(row);
             return (colorScale && Number.isFinite(value)) ? "hex has-data" : "hex";
           })
-          .attr("d", (cell) => {
-            const rings = cell.paths || (hexSide ? [hexPoints(cell.cx, cell.cy, hexSide)] : []);
-            return buildPathFromRings(rings, projection);
-          })
+          .attr("d", (cell) => buildPathFromRings(getCellRings(cell), projection))
           .attr("fill", (cell) => {
             const areaCode = resolveCellAreaCode(cell);
             const row = areaCode ? pconLookup.get(areaCode) : null;
@@ -3611,7 +3626,8 @@ function initHexMapCrController() {
           })
           .on("click", (event, cell) => {
             event.stopPropagation();
-            setSelectedCell(cell);
+            const areaCode = resolveCellAreaCode(cell);
+            setSelectedCell(selectedAreaCode && areaCode === selectedAreaCode ? null : cell);
           })
           .on("mouseenter", (event, cell) => {
             if (isMobileTooltipSuppressed()) {
@@ -3664,6 +3680,7 @@ function initHexMapCrController() {
           .on("mouseleave", () => {
             tooltip.classList.remove("visible");
           });
+        trackHexHover(svg.node(), hexes);
 
         const boundaryGroup = svg.append("g").attr("class", "region-boundaries");
         boundaryGroup.selectAll("path")
@@ -3679,6 +3696,18 @@ function initHexMapCrController() {
             }).join("");
             return `M${startX},${startY}${lines}`;
           }).join(""));
+        svg.append("g").attr("class", "hex-outlines");
+        svg.append("g").attr("class", "hex-outlines hex-selected-outlines");
+        labels.render({
+          cells: hexCells,
+          hexes: hexes.nodes(),
+          boundaries: boundaryPaths,
+          getOutline: getCellRings,
+          getName: (cell) => resolveCellAreaName(cell)
+            || resolveAreaName(pconLookup.get(resolveCellAreaCode(cell))),
+          getValue: (cell) => getMetricValue(pconLookup.get(resolveCellAreaCode(cell))),
+          project: projection,
+        });
         updateSelectedHexStyles();
         updateSelectedHexViewportShift();
       }
@@ -3701,6 +3730,8 @@ function initHexMapCrController() {
           return;
         }
         viewportFraming?.cancelViewportFrame?.("cr");
+        // Every region opens at its starting view, without labels.
+        zoomPan.reset(svg.node().id);
         activeRegion = normalized;
         urlState.noteCrRegion(normalized);
         const crSvgNode = svg.node();
